@@ -1,7 +1,7 @@
 name: Maven Publish
 
 # 各仓库默认分支推送后自动构建并发布到 gtodyssey Maven（不发 CurseForge / GitHub Release）。
-# 调用方写法见本仓库 README「主分支自动发布 Maven」一节。
+# 调用方写法见本仓库 README「GitHub Actions 发布 Maven」一节。
 on:
   workflow_call:
     inputs:
@@ -34,6 +34,10 @@ on:
       submodules:
         type: string
         default: 'false'
+      republish:
+        description: '由通过权限检查的手动工作流传入，允许重发已有 Maven 版本'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,14 +45,32 @@ permissions:
 jobs:
   publish:
     name: Publish to Maven
-    if: github.ref_name == github.event.repository.default_branch
+    if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     # 凭据只放在这个环境里，环境限定只有默认分支能用，其他分支上的工作流读不到
     environment: maven-publish
     timeout-minutes: 60
     env:
       REPO_URL: ${{ inputs.repository-url }}
+      REPUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.republish }}
     steps:
+      # GitHub Actions expressions compare strings without regard to case.
+      - name: Require the exact default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Maven 发布仅允许从仓库的默认分支运行。"
+            exit 1
+          fi
+
+      # Re-run failed jobs can reuse a successful authorization from the original attempt.
+      - name: Require a new manual dispatch
+        if: env.REPUBLISH == 'true' && github.run_attempt != '1'
+        run: |
+          echo "::error::请用 Run workflow 发起新的手动发布。"
+          exit 1
+
       - uses: actions/checkout@v4
         with:
           submodules: ${{ inputs.submodules }}
@@ -99,9 +121,13 @@ jobs:
           fi
           EXISTING=0; MISSING=0
           while IFS=: read -r G A V; do
-            case "$V" in
-              ''|unspecified|*+*) echo "::error::$G:$A 的版本号 '$V' 不能发布"; exit 1 ;;
-            esac
+            if [[ -z "$V" || "$V" == "unspecified" || ( "$REPUBLISH" != "true" && "$V" == *+* ) ]]; then
+              echo "::error::$G:$A 的版本号 '$V' 不能发布"
+              exit 1
+            fi
+            if [ "$REPUBLISH" = "true" ]; then
+              continue
+            fi
             URL="$REPO_URL/${G//.//}/$A/$V/$A-$V.pom"
             CODE=$(curl -s -o /dev/null -w '%{http_code}' -I --retry 3 "$URL")
             case "$CODE" in
@@ -114,7 +140,11 @@ jobs:
             echo "::error::同一次发布里部分坐标已存在、部分不存在，可能是上次发布中断，需要手动处理"
             exit 1
           fi
-          echo "publish=$([ "$MISSING" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          PUBLISH=false
+          if [ "$REPUBLISH" = "true" ] || [ "$MISSING" -gt 0 ]; then
+            PUBLISH=true
+          fi
+          echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
           echo "version=$(head -n1 "$RUNNER_TEMP/coords.txt" | cut -d: -f3)" >> "$GITHUB_OUTPUT"
 
       # 版本号已在 Maven 上：本次推送若改了会进 jar 的文件，说明改了代码却没改版本号，标红提醒推送者
@@ -173,11 +203,14 @@ jobs:
 
       - name: Build
         if: steps.pubs.outputs.publish == 'true'
-        run: ./gradlew ${{ inputs.build-tasks }} $GRADLE_ARGS
+        env:
+          BUILD_TASKS: ${{ inputs.build-tasks }}
+        run: ./gradlew $BUILD_TASKS $GRADLE_ARGS
 
       - name: Publish
         if: steps.pubs.outputs.publish == 'true'
         env:
+          PUBLISH_TASKS: ${{ inputs.publish-tasks }}
           ORG_GRADLE_PROJECT_gtodysseyRepositoryUsername: ${{ secrets.GTODYSSEY_MAVEN_USERNAME }}
           ORG_GRADLE_PROJECT_gtodysseyRepositoryPassword: ${{ secrets.GTODYSSEY_MAVEN_PASSWORD }}
         run: |
@@ -186,7 +219,19 @@ jobs:
             echo "::error::缺少密钥：仓库环境 maven-publish 里需要 GTODYSSEY_MAVEN_USERNAME / GTODYSSEY_MAVEN_PASSWORD"
             exit 1
           fi
-          ./gradlew ${{ inputs.publish-tasks }} $GRADLE_ARGS
+          INIT_ARGS=()
+          if [ "$REPUBLISH" = "true" ]; then
+            INIT="$RUNNER_TEMP/gto-republish.init.gradle"
+            cat > "$INIT" <<'EOF'
+          gradle.allprojects {
+              tasks.matching { it.name == 'gtoCheckMavenVersion' }.configureEach {
+                  enabled = false
+              }
+          }
+          EOF
+            INIT_ARGS=(-I "$INIT")
+          fi
+          ./gradlew $PUBLISH_TASKS $GRADLE_ARGS "${INIT_ARGS[@]}"
 
       - name: Verify
         if: steps.pubs.outputs.publish == 'true'
@@ -206,8 +251,11 @@ jobs:
             fi
             NAME="$A-$V$SUFFIX"
             URL="$REPO_URL/${G//.//}/$A/$V/$NAME"
+            if [ "$REPUBLISH" = "true" ]; then
+              URL="$URL?gto_ci_run=$GITHUB_RUN_ID"
+            fi
             LOCAL=$(sha256sum "$FILE" | cut -d' ' -f1)
-            REMOTE=$(curl -sSfL --retry 3 "$URL" | sha256sum | cut -d' ' -f1)
+            REMOTE=$(curl -sSfL --retry 3 -H 'Cache-Control: no-cache' "$URL" | sha256sum | cut -d' ' -f1)
             if [ "$LOCAL" != "$REMOTE" ]; then
               echo "::error::Maven 上的 $NAME 与本次构建不一致"
               exit 1

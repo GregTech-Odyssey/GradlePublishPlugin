@@ -1,0 +1,107 @@
+name: Manual Maven Publish
+
+on:
+  workflow_call:
+    inputs:
+      build-tasks:
+        type: string
+        default: assemble
+      gradle-args:
+        type: string
+        default: ''
+
+jobs:
+  authorize:
+    name: Authorize manual Maven publish
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository_owner == 'GregTech-Odyssey' &&
+      github.ref_type == 'branch' &&
+      github.ref_name == github.event.repository.default_branch
+    permissions:
+      actions: read
+    runs-on: ubuntu-latest
+    environment: maven-publish
+    timeout-minutes: 5
+    steps:
+      - name: Require the exact default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Maven 发布仅允许从仓库的默认分支运行。"
+            exit 1
+          fi
+
+      - name: Require a new manual dispatch
+        if: github.run_attempt != '1'
+        run: |
+          echo "::error::请用 Run workflow 发起新的手动发布。"
+          exit 1
+
+      - name: Create a GitHub App token for authorization
+        id: access-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.GTO_MAVEN_AUTH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GTO_MAVEN_AUTH_APP_PRIVATE_KEY }}
+          owner: GregTech-Odyssey
+          repositories: GTOCore-GTOlib
+          permission-members: read
+          permission-metadata: read
+
+      - name: Check organization membership and GTOLib access
+        env:
+          GH_TOKEN: ${{ steps.access-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::未取得 GitHub App 安装令牌。"
+            exit 1
+          fi
+          if ! gh api "orgs/GregTech-Odyssey/memberships/$GITHUB_ACTOR" --jq '.state' | grep -qx active; then
+            echo "::error::无法确认 @$GITHUB_ACTOR 是 GregTech-Odyssey 的有效成员。"
+            exit 1
+          fi
+          if ! gh api "repos/GregTech-Odyssey/GTOCore-GTOlib/collaborators/$GITHUB_ACTOR/permission" --jq '.permission' | grep -Exq 'read|write|admin'; then
+            echo "::error::无法确认 @$GITHUB_ACTOR 拥有 GTOLib 仓库的读取权限。"
+            exit 1
+          fi
+
+      - name: Check five-minute cooldown
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          DISPATCHED=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')
+          CUTOFF=$(date -u -d "@$(( $(date -d "$DISPATCHED" +%s) - 300 ))" +%FT%TZ)
+          LAST=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=gto-manual-maven-publish&per_page=100" |
+            jq -rs --arg since "$CUTOFF" --arg branch "$GITHUB_REF_NAME" '
+              [.[].artifacts[] | select(.created_at > $since and .workflow_run.head_branch == $branch)]
+              | max_by(.created_at) | .created_at // empty
+            ')
+          if [ -n "$LAST" ]; then
+            echo "::error::该仓库距上次接受手动发布（$LAST）未满 5 分钟。"
+            exit 1
+          fi
+          printf '%s\n' "$GITHUB_RUN_ID" > "$RUNNER_TEMP/maven-manual-publish.txt"
+
+      # 调用方使用 publish-maven 并发组，记录完成后才进入构建。
+      - name: Record accepted manual publish
+        uses: actions/upload-artifact@v4
+        with:
+          name: gto-manual-maven-publish
+          path: ${{ runner.temp }}/maven-manual-publish.txt
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: authorize
+    permissions:
+      contents: read
+    uses: ./.github/workflows/maven-publish.yml
+    with:
+      build-tasks: ${{ inputs.build-tasks }}
+      gradle-args: ${{ inputs.gradle-args }}
+      republish: true
+    secrets: inherit

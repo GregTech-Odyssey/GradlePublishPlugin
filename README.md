@@ -311,7 +311,7 @@ GitHub Token 也支持环境变量 `GH_TOKEN` 或 `GITHUB_TOKEN`。
 | `gtoPublishCurseforge` | 上传 JAR 到 CurseForge（包含 Maven 一致性校验；仅 MC 模组，非 MC 库模式下跳过） |
 | `gtoPublish` | 总入口：validate → build → 所有启用目标 |
 
-## 主分支自动发布 Maven
+## GitHub Actions 发布 Maven
 
 本仓库的 `.github/workflows/maven-publish.yml` 是组织共用的自动发布流程：默认分支每次推送后检查当前版本是否已在 Maven 上，没有就构建并执行 `gtoPublishMaven`，再逐个下载比对 sha256。不跑 `gtoValidate`：脚本里写了 `publishCurseforge = true` 的仓库会被它要求 CF 令牌，而它的凭据与版本检查流程里已经自己做了。不发 CurseForge，也不发 GitHub Release。
 
@@ -342,13 +342,31 @@ permissions:
 
 jobs:
   publish:
+    if: github.event_name == 'push'
     uses: GregTech-Odyssey/GradlePublishPlugin/.github/workflows/maven-publish.yml@main
+    secrets: inherit
+
+  republish:
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      actions: read
+      contents: read
+    uses: GregTech-Odyssey/GradlePublishPlugin/.github/workflows/maven-republish.yml@main
     secrets: inherit
 ```
 
 可选输入：`java-version`（默认装 17 与 21，用最后一个跑 Gradle）、`build-tasks`（默认 `assemble`）、`publish-tasks`（默认 `gtoPublishMaven`）、`gradle-args`、`ignored-paths`、`submodules`。
 
-仓库还要建环境 `maven-publish`：部署分支只允许默认分支，环境密钥 `GTODYSSEY_MAVEN_USERNAME`、`GTODYSSEY_MAVEN_PASSWORD`。密钥只放在这个环境里，其他分支上的工作流读不到。
+自动和手动发布都只接受当前仓库默认分支的完整引用，分支名称区分大小写。仓库管理员还需在 `maven-publish` 环境的部署规则中，仅添加一条与当前默认分支同名的 Branch 规则。将 `GTODYSSEY_MAVEN_USERNAME` 和 `GTODYSSEY_MAVEN_PASSWORD` 放在此环境的密钥中。
+
+手动发布通过 GitHub 签发的事件识别执行者，使用组织的 GitHub App 查询其成员状态和 GTOLib 仓库权限。
+
+1. 在 GregTech-Odyssey 组织下注册私有 GitHub App。授予组织级 `Members: Read-only` 和仓库级 `Metadata: Read-only`，将 App 安装到组织下的 `GTOCore-GTOlib` 仓库。
+2. 在 App 设置中获取 Client ID 并生成私钥。每个启用手动发布的仓库在 `maven-publish` 环境中设置变量 `GTO_MAVEN_AUTH_APP_CLIENT_ID` 和密钥 `GTO_MAVEN_AUTH_APP_PRIVATE_KEY`。
+
+工作流为权限检查签发短期安装令牌，作业结束时撤销。
+
+手动发布仅限拥有 GTOLib 读取权限的有效组织成员。具备发布目标仓库写权限时，在 Actions 的 **Publish Maven** 页面选择默认分支并点击 **Run workflow**。每个仓库在接受一次手动发布后等待 5 分钟才接受下一次，构建失败也计入间隔。再次尝试用 **Run workflow** 发起。手动运行调用 `gtoPublishMaven`，允许重发已有版本，Maven 仓库需允许凭据覆盖该版本。只启用手动发布的仓库可省略 `push` 触发器和 `publish` 作业，也需使用 `publish-maven` 并发组。手动工作流支持 `build-tasks` 与 `gradle-args`。
 
 ## 发布此插件
 
